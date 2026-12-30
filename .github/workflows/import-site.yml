@@ -1,0 +1,83 @@
+name: Import site and videos from old host
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download site files, posters and videos
+        run: |
+          set -euo pipefail
+          BASE="https://five-3d-shorts-sagk3k-preview.freebuff.site"
+          mkdir -p p v
+          for f in index.html ep02.html manifest.webmanifest save.js favicon-32.png apple-touch-icon.png icon-192.png icon-512.png icon-1024.png; do
+            curl -fsSL --retry 6 --retry-delay 4 -o "$f" "$BASE/$f"
+            echo "got $f $(stat -c%s "$f")"
+          done
+          grep -ohE 'p/[A-Za-z0-9._-]+' index.html ep02.html | sort -u > /tmp/posters.txt
+          grep -ohE 'v/[A-Za-z0-9._-]+\.mp4' index.html ep02.html | sort -u > /tmp/videos.txt
+          echo "posters=$(wc -l < /tmp/posters.txt) videos=$(wc -l < /tmp/videos.txt)"
+          test "$(wc -l < /tmp/videos.txt)" -eq 44
+          while read -r rel; do
+            curl -fsSL --retry 6 --retry-delay 4 -o "$rel" "$BASE/$rel"
+            echo "got $rel $(stat -c%s "$rel")"
+          done < <(cat /tmp/posters.txt /tmp/videos.txt)
+
+      - name: Re-encode sky-long.mp4 under the 100 MiB limit
+        run: |
+          set -euo pipefail
+          f=v/sky-long.mp4
+          size=$(stat -c%s "$f")
+          if [ "$size" -gt 104857600 ]; then
+            dur=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$f")
+            vb=$(python3 -c "print(int((92000000*8/$dur-128000)/1000))")
+            echo "sky-long $size bytes, $dur s, video bitrate ${vb}k"
+            ffmpeg -hide_banner -loglevel error -y -i "$f" -c:v libx264 -preset medium -b:v "${vb}k" -pass 1 -passlogfile /tmp/sky2 -an -f mp4 /dev/null
+            ffmpeg -hide_banner -loglevel error -y -i "$f" -c:v libx264 -preset medium -b:v "${vb}k" -pass 2 -passlogfile /tmp/sky2 -c:a aac -b:a 128k -movflags +faststart v/sky-long.new.mp4
+            mv v/sky-long.new.mp4 "$f"
+            echo "sky-long now $(stat -c%s "$f") bytes"
+          fi
+
+      - name: Fix paths for GitHub Pages
+        run: |
+          set -euo pipefail
+          python3 -c '
+          import os, re
+          sky = str(os.path.getsize("v/sky-long.mp4"))
+          mb = str(round(os.path.getsize("v/sky-long.mp4") / 1000000))
+          for name in ["index.html", "ep02.html"]:
+              s = open(name, encoding="utf-8").read()
+              for a, b in [("\"/favicon-32.png\"", "\"favicon-32.png\""),
+                           ("\"/apple-touch-icon.png\"", "\"apple-touch-icon.png\""),
+                           ("\"/manifest.webmanifest\"", "\"manifest.webmanifest\""),
+                           ("\"/save.js\"", "\"save.js\""),
+                           ("href=\"ep02\"", "href=\"ep02.html\""),
+                           ("116 MB", mb + " MB")]:
+                  s = s.replace(a, b)
+              s = re.sub("(data-save=\"v/sky-long.mp4\"[^>]*?data-bytes=\")\\d+", "\\g<1>" + sky, s)
+              open(name, "w", encoding="utf-8").write(s)
+          m = open("manifest.webmanifest", encoding="utf-8").read()
+          m = m.replace("\"start_url\": \"/\"", "\"start_url\": \"./\"")
+          m = m.replace("\"scope\": \"/\"", "\"scope\": \"./\"")
+          m = m.replace("\"/icon-", "\"icon-")
+          open("manifest.webmanifest", "w", encoding="utf-8").write(m)
+          '
+
+      - name: Commit and push
+        run: |
+          set -euo pipefail
+          touch .nojekyll
+          git rm -q .github/workflows/import-site.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Import the Almost Relevant site and all videos"
+          git push
